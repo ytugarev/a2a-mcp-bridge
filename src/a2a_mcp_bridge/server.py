@@ -23,6 +23,8 @@ Configure via environment variables (see README) or MCP client args.
 
 import asyncio
 import os
+import signal
+import sys
 import time
 
 import httpx
@@ -43,7 +45,7 @@ from a2a.types import (
     TaskState,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 DEFAULT_AGENT_URL = os.environ.get("A2A_AGENT_URL", "http://localhost:8001")
 TIMEOUT_SECONDS = float(os.environ.get("A2A_TIMEOUT_SECONDS", "300"))
@@ -280,6 +282,21 @@ async def get_a2a_task(task_id: str, agent_url: str = DEFAULT_AGENT_URL) -> str:
 
 
 def main() -> None:
+    # MCP clients talk to us over a pipe, so a terminal on stdin means someone
+    # started the bridge by hand. stderr only: stdout carries the protocol.
+    if sys.stdin.isatty():
+        print(
+            f"a2a-mcp-bridge {__version__} is running and waiting for an MCP client.\n"
+            "It is normally started by the client (e.g. Claude Desktop), not by hand;\n"
+            "see https://github.com/ytugarev/a2a-mcp-bridge#configure\n"
+            "Press Ctrl+C to stop.",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Let Ctrl+C end the process directly. Python's own handling waits for the
+    # SDK's stdin reader, which stays blocked until the user presses Enter.
+    # Safe because the bridge holds no state that needs cleaning up.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     mcp.run(transport="stdio")
 
 

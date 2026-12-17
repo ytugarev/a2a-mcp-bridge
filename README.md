@@ -54,6 +54,10 @@ its dependencies on first launch, no `pip install` and no venv to manage:
 uv run --script /absolute/path/to/server.py
 ```
 
+**Nothing happens after install?** That is expected when you run one of these
+commands by hand: the bridge is waiting for an MCP client on stdin. Press Ctrl+C
+and let your client start it, as shown below.
+
 ## Configure
 
 Three environment variables, all optional:
@@ -66,13 +70,34 @@ Three environment variables, all optional:
 
 ### Claude Desktop
 
-Add to `claude_desktop_config.json`:
+Add to `claude_desktop_config.json` (for a pip install; `uvx` is below):
 
 ```json
 {
   "mcpServers": {
     "a2a-bridge": {
       "command": "a2a-mcp-bridge",
+      "env": {
+        "A2A_AGENT_URL": "http://192.168.1.50:8001"
+      }
+    }
+  }
+}
+```
+
+Using `uvx` instead (Option A above), with the absolute path to `uvx` (on
+Windows, `(Get-Command uvx).Source` prints it; double the backslashes in JSON):
+
+```json
+{
+  "mcpServers": {
+    "a2a-bridge": {
+      "command": "/absolute/path/to/uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ytugarev/a2a-mcp-bridge",
+        "a2a-mcp-bridge"
+      ],
       "env": {
         "A2A_AGENT_URL": "http://192.168.1.50:8001"
       }
