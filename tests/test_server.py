@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from a2a.types import (
@@ -5,109 +7,122 @@ from a2a.types import (
     Message,
     Part,
     Role,
+    StreamResponse,
     Task,
+    TaskArtifactUpdateEvent,
     TaskState,
     TaskStatus,
-    TextPart,
+    TaskStatusUpdateEvent,
 )
 
 from a2a_mcp_bridge import server
-from a2a_mcp_bridge.server import _extract_text, _ids_footer
+from a2a_mcp_bridge.server import _apply_event, _extract_text, _ids_footer
 
 
-def _text_part(text: str) -> Part:
-    return Part(root=TextPart(text=text))
+def _message(*texts: str, **kwargs) -> Message:
+    return Message(
+        message_id="m1",
+        role=Role.ROLE_AGENT,
+        parts=[Part(text=t) for t in texts],
+        **kwargs,
+    )
+
+
+def _artifact(artifact_id: str, *texts: str) -> Artifact:
+    return Artifact(artifact_id=artifact_id, parts=[Part(text=t) for t in texts])
+
+
+def _task(state, *artifacts: Artifact, message: Message | None = None, id="t1") -> Task:
+    return Task(
+        id=id,
+        context_id="c1",
+        status=TaskStatus(state=state, message=message),
+        artifacts=artifacts,
+    )
+
+
+def _status_event(state, message: Message | None = None) -> StreamResponse:
+    return StreamResponse(
+        status_update=TaskStatusUpdateEvent(
+            task_id="t1",
+            context_id="c1",
+            status=TaskStatus(state=state, message=message),
+        )
+    )
+
+
+def _artifact_event(artifact: Artifact, append: bool = False) -> StreamResponse:
+    return StreamResponse(
+        artifact_update=TaskArtifactUpdateEvent(
+            task_id="t1", context_id="c1", artifact=artifact, append=append
+        )
+    )
+
+
+def _fold(*events: StreamResponse) -> Task:
+    task = None
+    for event in events:
+        task = _apply_event(task, event)
+    return task
+
+
+# --- _extract_text ---
 
 
 def test_extract_text_from_message():
-    msg = Message(
-        message_id="m1",
-        role=Role.agent,
-        parts=[_text_part("hello"), _text_part("world")],
+    assert _extract_text(_message("hello", "world")) == "hello\nworld"
+
+
+def test_extract_text_joins_all_artifact_parts():
+    task = _task(
+        TaskState.TASK_STATE_COMPLETED,
+        _artifact("a1", "draft"),
+        _artifact("a2", "critique"),
     )
-    assert _extract_text(msg) == "hello\nworld"
+    assert _extract_text(task) == "draft\ncritique"
 
 
-def test_extract_text_from_task_tuple_joins_all_artifact_parts():
-    task = Task(
-        id="t1",
-        context_id="c1",
-        status=TaskStatus(state=TaskState.completed),
-        artifacts=[
-            Artifact(artifact_id="a1", parts=[_text_part("draft")]),
-            Artifact(artifact_id="a2", parts=[_text_part("critique")]),
-        ],
+def test_extract_text_skips_non_text_parts():
+    artifact = Artifact(
+        artifact_id="a1",
+        parts=[Part(url="https://example.com/x.png"), Part(text="caption")],
     )
-    assert _extract_text((task, None)) == "draft\ncritique"
+    assert _extract_text(_task(TaskState.TASK_STATE_COMPLETED, artifact)) == "caption"
 
 
-def test_extract_text_completed_task_with_no_artifacts_falls_back_to_task_str():
-    task = Task(
-        id="t2",
-        context_id="c2",
-        status=TaskStatus(state=TaskState.completed),
-        artifacts=None,
+def test_extract_text_without_any_text_falls_back_to_readable_json():
+    artifact = Artifact(artifact_id="a1", name="отчёт", parts=[Part(url="file:///x")])
+    result = _extract_text(_task(TaskState.TASK_STATE_COMPLETED, artifact))
+    assert json.loads(result)["id"] == "t1"
+    assert "отчёт" in result
+
+
+@pytest.mark.parametrize(
+    "state, label",
+    [
+        (TaskState.TASK_STATE_FAILED, "failed"),
+        (TaskState.TASK_STATE_INPUT_REQUIRED, "input-required"),
+        (TaskState.TASK_STATE_AUTH_REQUIRED, "auth-required"),
+        (TaskState.TASK_STATE_UNSPECIFIED, "unknown"),
+    ],
+)
+def test_extract_text_surfaces_state_and_status_message(state, label):
+    assert _extract_text(_task(state, message=_message("details"))) == (
+        f"[task {label}] details"
     )
-    # No artifacts, no status message, completed: nothing meaningful to return.
-    # Falls back to str(task) -- NOT str of the whole (task, update) tuple.
-    assert _extract_text((task, None)) == str(task)
-
-
-def test_extract_text_failed_task_surfaces_status_message_and_state():
-    task = Task(
-        id="t3",
-        context_id="c3",
-        status=TaskStatus(
-            state=TaskState.failed,
-            message=Message(
-                message_id="s3",
-                role=Role.agent,
-                parts=[_text_part("upstream model timed out")],
-            ),
-        ),
-        artifacts=None,
-    )
-    result = _extract_text((task, None))
-    assert result == "[task failed] upstream model timed out"
-
-
-def test_extract_text_input_required_surfaces_followup_question():
-    task = Task(
-        id="t4",
-        context_id="c4",
-        status=TaskStatus(
-            state=TaskState.input_required,
-            message=Message(
-                message_id="s4",
-                role=Role.agent,
-                parts=[_text_part("which environment: staging or prod?")],
-            ),
-        ),
-        artifacts=None,
-    )
-    result = _extract_text((task, None))
-    assert result == "[task input-required] which environment: staging or prod?"
+    assert _extract_text(_task(state)) == f"[task {label}]"
 
 
 def test_extract_text_completed_task_prefers_artifacts_over_status_message():
-    task = Task(
-        id="t5",
-        context_id="c5",
-        status=TaskStatus(
-            state=TaskState.completed,
-            message=Message(
-                message_id="s5",
-                role=Role.agent,
-                parts=[_text_part("ignore me")],
-            ),
-        ),
-        artifacts=[Artifact(artifact_id="a5", parts=[_text_part("the answer")])],
+    task = _task(
+        TaskState.TASK_STATE_COMPLETED,
+        _artifact("a1", "the answer"),
+        message=_message("ignore me"),
     )
-    assert _extract_text((task, None)) == "the answer"
+    assert _extract_text(task) == "the answer"
 
 
-def test_extract_text_falls_back_to_str_for_unknown_shape():
-    assert _extract_text("plain string") == "plain string"
+# --- _ids_footer ---
 
 
 def test_ids_footer_with_both_ids():
@@ -115,91 +130,134 @@ def test_ids_footer_with_both_ids():
 
 
 def test_ids_footer_omits_missing_ids():
-    assert _ids_footer("t1", None) == "\n\n[a2a task_id=t1]"
-    assert _ids_footer(None, None) == ""
+    assert _ids_footer("t1", "") == "\n\n[a2a task_id=t1]"
+    assert _ids_footer("", "") == ""
+
+
+# --- _apply_event ---
+
+
+def test_apply_event_builds_task_from_updates_without_snapshot():
+    task = _fold(
+        _status_event(TaskState.TASK_STATE_WORKING),
+        _artifact_event(_artifact("a1", "answer")),
+        _status_event(TaskState.TASK_STATE_COMPLETED),
+    )
+    assert (task.id, task.context_id) == ("t1", "c1")
+    assert _extract_text(task) == "answer"
+
+
+def test_apply_event_appends_chunks_to_matching_artifact():
+    task = _fold(
+        _artifact_event(_artifact("a1", "one")),
+        _artifact_event(_artifact("a2", "other")),
+        _artifact_event(_artifact("a1", "two"), append=True),
+        _status_event(TaskState.TASK_STATE_COMPLETED),
+    )
+    assert _extract_text(task) == "one\ntwo\nother"
+
+
+def test_apply_event_replaces_artifact_when_not_appending():
+    task = _fold(
+        _artifact_event(_artifact("a1", "partial")),
+        _artifact_event(_artifact("a1", "final")),
+        _status_event(TaskState.TASK_STATE_COMPLETED),
+    )
+    assert _extract_text(task) == "final"
+
+
+def test_apply_event_keeps_append_for_unseen_artifact():
+    task = _fold(
+        _artifact_event(_artifact("a1", "orphan"), append=True),
+        _status_event(TaskState.TASK_STATE_COMPLETED),
+    )
+    assert _extract_text(task) == "orphan"
+
+
+# --- tools, against a fake A2A client ---
 
 
 class _FakeA2AClient:
-    """Stands in for the a2a-sdk Client: replays canned send_message results
-    (raising any Exception in the list mid-stream) and records what was sent."""
+    """Stands in for the a2a-sdk Client: replays canned stream events (raising
+    any Exception in the list mid-stream) and records what was sent."""
 
-    def __init__(self, results=(), task=None):
-        self._results = list(results)
+    def __init__(self, events=(), task=None):
+        self._events = list(events)
         self._task = task
-        self.sent_messages = []
-        self.queried_params = []
+        self.sent = []
+        self.queried = []
 
-    async def send_message(self, msg):
-        self.sent_messages.append(msg)
-        for result in self._results:
-            if isinstance(result, Exception):
-                raise result
-            yield result
+    async def send_message(self, request):
+        self.sent.append(request.message)
+        for event in self._events:
+            if isinstance(event, Exception):
+                raise event
+            yield event
 
-    async def get_task(self, params):
-        self.queried_params.append(params)
+    async def get_task(self, request):
+        self.queried.append(request)
         return self._task
 
 
-def _fake_factory(client):
-    class _FakeFactory:
-        @classmethod
-        async def connect(cls, agent_url, client_config=None):
+@pytest.fixture
+def use_client(monkeypatch):
+    def install(client):
+        async def create_client(agent_url, client_config=None):
             return client
 
-    return _FakeFactory
+        monkeypatch.setattr(server, "create_client", create_client)
+        return client
+
+    return install
 
 
-def _completed_task(task_id="t1", context_id="c1", answer="the answer") -> Task:
-    return Task(
-        id=task_id,
-        context_id=context_id,
-        status=TaskStatus(state=TaskState.completed),
-        artifacts=[Artifact(artifact_id="a1", parts=[_text_part(answer)])],
-    )
+def _completed() -> Task:
+    return _task(TaskState.TASK_STATE_COMPLETED, _artifact("a1", "the answer"))
 
 
 @pytest.mark.asyncio
-async def test_send_message_appends_ids_footer(monkeypatch):
-    client = _FakeA2AClient(results=[(_completed_task(), None)])
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
-
+async def test_send_message_appends_ids_footer(use_client):
+    use_client(_FakeA2AClient([StreamResponse(task=_completed())]))
     result = await server.send_a2a_message("hi")
     assert result == "the answer\n\n[a2a task_id=t1 context_id=c1]"
 
 
 @pytest.mark.asyncio
-async def test_send_message_passes_continuation_ids(monkeypatch):
-    client = _FakeA2AClient(results=[(_completed_task(), None)])
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
+async def test_send_message_plain_message_reply(use_client):
+    reply = _message("hello", context_id="c1")
+    use_client(_FakeA2AClient([StreamResponse(message=reply)]))
+    assert await server.send_a2a_message("hi") == "hello\n\n[a2a context_id=c1]"
 
+
+@pytest.mark.asyncio
+async def test_send_message_no_events_is_an_error(use_client):
+    use_client(_FakeA2AClient())
+    result = await server.send_a2a_message("hi")
+    assert result == "A2A Error: agent returned no result"
+
+
+@pytest.mark.asyncio
+async def test_send_message_passes_continuation_ids(use_client):
+    client = use_client(_FakeA2AClient([StreamResponse(task=_completed())]))
     await server.send_a2a_message("staging", task_id="t1", context_id="c1")
-    sent = client.sent_messages[0]
-    assert sent.task_id == "t1"
-    assert sent.context_id == "c1"
+    (sent,) = client.sent
+    assert (sent.task_id, sent.context_id) == ("t1", "c1")
+    assert sent.role == Role.ROLE_USER
+    assert [p.text for p in sent.parts] == ["staging"]
 
 
 @pytest.mark.asyncio
-async def test_send_message_fresh_call_has_no_ids(monkeypatch):
-    client = _FakeA2AClient(results=[(_completed_task(), None)])
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
-
+async def test_send_message_fresh_call_has_no_ids(use_client):
+    client = use_client(_FakeA2AClient([StreamResponse(task=_completed())]))
     await server.send_a2a_message("hi")
-    sent = client.sent_messages[0]
-    assert sent.task_id is None
-    assert sent.context_id is None
+    (sent,) = client.sent
+    assert (sent.task_id, sent.context_id) == ("", "")
 
 
 @pytest.mark.asyncio
-async def test_send_message_error_after_task_started_names_task_id(monkeypatch):
-    working = Task(
-        id="t9",
-        context_id="c9",
-        status=TaskStatus(state=TaskState.working),
-    )
-    client = _FakeA2AClient(results=[(working, None), TimeoutError("read timed out")])
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
-
+async def test_send_message_error_after_task_started_names_task_id(use_client):
+    working = StreamResponse(task=_task(TaskState.TASK_STATE_WORKING, id="t9"))
+    use_client(_FakeA2AClient([working, TimeoutError("read timed out")]))
     result = await server.send_a2a_message("hi")
     assert result.startswith("A2A Error: read timed out")
     assert "get_a2a_task" in result
@@ -207,19 +265,14 @@ async def test_send_message_error_after_task_started_names_task_id(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_send_message_error_before_task_started_has_no_rescue_hint(monkeypatch):
-    client = _FakeA2AClient(results=[ConnectionError("refused")])
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
-
-    result = await server.send_a2a_message("hi")
-    assert result == "A2A Error: refused"
+async def test_send_message_error_before_task_started_has_no_rescue_hint(use_client):
+    use_client(_FakeA2AClient([ConnectionError("refused")]))
+    assert await server.send_a2a_message("hi") == "A2A Error: refused"
 
 
 @pytest.mark.asyncio
-async def test_get_a2a_task_returns_text_and_footer(monkeypatch):
-    client = _FakeA2AClient(task=_completed_task(task_id="t7", context_id="c7"))
-    monkeypatch.setattr(server, "ClientFactory", _fake_factory(client))
-
-    result = await server.get_a2a_task("t7")
-    assert result == "the answer\n\n[a2a task_id=t7 context_id=c7]"
-    assert client.queried_params[0].id == "t7"
+async def test_get_a2a_task_returns_text_and_footer(use_client):
+    client = use_client(_FakeA2AClient(task=_completed()))
+    result = await server.get_a2a_task("t1")
+    assert result == "the answer\n\n[a2a task_id=t1 context_id=c1]"
+    assert client.queried[0].id == "t1"

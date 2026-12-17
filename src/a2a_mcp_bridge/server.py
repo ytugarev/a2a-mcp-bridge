@@ -1,13 +1,14 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mcp>=1.0.0,<2.0.0", "a2a-sdk>=0.3.26,<1.0.0", "httpx>=0.27"]
+# dependencies = ["mcp>=2.0.0,<3.0.0", "a2a-sdk>=1.1.0,<2.0.0", "httpx>=0.28.1"]
 # ///
 """A2A <-> MCP bridge.
 
 Exposes an A2A agent (e.g. a Google ADK `to_a2a` server) as MCP tools, so any
 MCP client (Claude Desktop, etc.) can call it. Built directly on `a2a-sdk`
-(0.3.26+), which speaks the current A2A JSON-RPC dialect: `message/send`,
-`message/stream`, `tasks/get`, ... .
+1.x, which picks the JSON-RPC dialect from the agent's card: A2A 1.0
+(`SendMessage`, `SendStreamingMessage`, `GetTask`, ...) or, for agents that
+still advertise 0.3, `message/send`, `message/stream`, `tasks/get`, ... .
 
 Older community bridges (e.g. `a2a-mcp-server` on PyPI) predate `a2a-sdk` and
 hardcode a draft-era method set (`tasks/send`, `tasks/sendSubscribe`, ...).
@@ -25,61 +26,119 @@ import os
 import time
 
 import httpx
-from mcp.server.fastmcp import Context, FastMCP
+from google.protobuf.json_format import MessageToJson
+from mcp.server.mcpserver import Context, MCPServer
 
-from a2a.client.client_factory import ClientFactory, ClientConfig
-from a2a.client.helpers import create_text_message_object
-from a2a.types import Message, Task, TaskQueryParams
+from a2a.client import ClientConfig, create_client
+from a2a.helpers import get_text_parts, new_text_message
+from a2a.types import (
+    GetExtendedAgentCardRequest,
+    GetTaskRequest,
+    Message,
+    Role,
+    SendMessageRequest,
+    StreamResponse,
+    Task,
+    TaskArtifactUpdateEvent,
+    TaskState,
+)
+
+__version__ = "0.2.0"
 
 DEFAULT_AGENT_URL = os.environ.get("A2A_AGENT_URL", "http://localhost:8001")
 TIMEOUT_SECONDS = float(os.environ.get("A2A_TIMEOUT_SECONDS", "300"))
 HEARTBEAT_SECONDS = float(os.environ.get("A2A_HEARTBEAT_SECONDS", "15"))
 
-mcp = FastMCP("a2a-mcp-bridge")
+mcp = MCPServer("a2a-mcp-bridge", version=__version__)
 
 
 def _texts_from_parts(parts) -> list[str]:
-    """Join the text of every TextPart in a parts list, skipping File/DataParts.
+    """Collect the text of every text part, skipping file/data parts.
 
     Some agent pipelines tag every text chunk with metadata (e.g.
     `adk_thought: True`) instead of marking one part as the "final answer",
     so this deliberately does not filter on part metadata -- it just takes
-    every TextPart it finds.
+    every text part it finds.
     """
-    return [p.root.text for p in (parts or []) if getattr(p.root, "text", None)]
+    return [text for text in get_text_parts(parts) if text]
 
 
-def _extract_text(result: Task | Message | tuple) -> str:
-    """Pull the meaningful text out of a send_message result.
+def _dump(result: Task | Message) -> str:
+    """Readable last resort for results without text.
+
+    JSON rather than str(): protobuf's text format octal-escapes non-ASCII.
+    """
+    return MessageToJson(result, ensure_ascii=False)
+
+
+def _state_name(task: Task) -> str:
+    """Task state as its short A2A label, e.g. `input-required`."""
+    if task.status.state == TaskState.TASK_STATE_UNSPECIFIED:
+        return "unknown"
+    name = TaskState.Name(task.status.state)
+    return name.removeprefix("TASK_STATE_").lower().replace("_", "-")
+
+
+def _apply_artifact_update(task: Task, event: TaskArtifactUpdateEvent) -> None:
+    """Merge a streamed artifact chunk into the task.
+
+    `append` extends the artifact with the same id; otherwise the event
+    replaces it. An `append` for an artifact we never saw is kept as a new
+    artifact, so a misbehaving agent doesn't cost us its text.
+    """
+    for artifact in task.artifacts:
+        if artifact.artifact_id == event.artifact.artifact_id:
+            if event.append:
+                artifact.parts.extend(event.artifact.parts)
+            else:
+                artifact.CopyFrom(event.artifact)
+            return
+    task.artifacts.append(event.artifact)
+
+
+def _apply_event(task: Task | None, event: StreamResponse) -> Task:
+    """Fold a task-related stream event into the task built up so far.
+
+    The 1.x SDK client yields raw events (a task snapshot, then status and
+    artifact updates) and leaves assembling the final task to the caller.
+    Returns a new Task when there is none yet or the event is a snapshot.
+    """
+    if event.HasField("task"):
+        return event.task
+    is_status = event.HasField("status_update")
+    update = event.status_update if is_status else event.artifact_update
+    if task is None:
+        task = Task(id=update.task_id, context_id=update.context_id)
+    if is_status:
+        task.status.CopyFrom(update.status)
+    else:
+        _apply_artifact_update(task, update)
+    return task
+
+
+def _extract_text(result: Task | Message) -> str:
+    """Pull the meaningful text out of an agent's result.
 
     For a Task, artifacts hold the answer on success -- but on `failed` /
     `input-required` (and other states that produce no artifact) the relevant
     text lives in `task.status.message` (the failure reason or the agent's
     follow-up question). We check artifacts first, then fall back to the
     status message, so those states surface as legible text instead of a raw
-    object dump. Non-`completed` terminal states are prefixed so the caller
-    can tell an answer from an error.
+    object dump. States other than `completed` are prefixed so the caller can
+    tell an answer from an error.
     """
-    if isinstance(result, tuple):
-        task, _update = result
-    elif isinstance(result, Message):
-        return "\n".join(_texts_from_parts(result.parts)) or str(result)
-    else:
-        return str(result)
+    if isinstance(result, Message):
+        return "\n".join(_texts_from_parts(result.parts)) or _dump(result)
 
-    texts = [t for a in (task.artifacts or []) for t in _texts_from_parts(a.parts)]
-
-    status = getattr(task, "status", None)
-    state = getattr(status, "state", None)
-    if not texts and status is not None and status.message is not None:
-        texts = _texts_from_parts(status.message.parts)
+    texts = [t for a in result.artifacts for t in _texts_from_parts(a.parts)]
+    if not texts:
+        texts = _texts_from_parts(result.status.message.parts)
 
     body = "\n".join(texts)
-    state_value = getattr(state, "value", state)
-    if state_value and state_value != "completed":
-        label = f"[task {state_value}]"
-        return f"{label} {body}".rstrip() if body else label
-    return body or str(task)
+    state = _state_name(result)
+    if state != "completed":
+        return f"[task {state}] {body}".rstrip()
+    return body or _dump(result)
 
 
 def _ids_footer(task_id: str | None, context_id: str | None) -> str:
@@ -103,8 +162,8 @@ async def get_agent_card(agent_url: str = DEFAULT_AGENT_URL) -> str:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as httpx_client:
             config = ClientConfig(streaming=False, httpx_client=httpx_client)
-            client = await ClientFactory.connect(agent_url, client_config=config)
-            card = await client.get_card()
+            client = await create_client(agent_url, client_config=config)
+            card = await client.get_extended_agent_card(GetExtendedAgentCardRequest())
             skills = ", ".join(s.name for s in card.skills) if card.skills else "None"
             return f"Agent Name: {card.name}\nDescription: {card.description}\nSkills: {skills}"
     except Exception as e:
@@ -138,7 +197,7 @@ async def send_a2a_message(
 
     async def report(note: str) -> None:
         # Progress is best-effort: a failed notification must not kill the
-        # in-flight A2A call. FastMCP no-ops when the client sent no
+        # in-flight A2A call. The SDK no-ops when the client sent no
         # progressToken.
         if ctx is None:
             return
@@ -157,39 +216,40 @@ async def send_a2a_message(
     seen_task: Task | None = None
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as httpx_client:
-            # streaming=True uses message/stream when the agent's card
-            # advertises streaming (each SSE event also resets the httpx read
-            # timeout); the SDK falls back to blocking message/send otherwise.
+            # streaming=True streams when the agent's card advertises it (each
+            # SSE event also resets the httpx read timeout); the SDK falls
+            # back to a blocking send otherwise.
             config = ClientConfig(streaming=True, httpx_client=httpx_client)
-            client = await ClientFactory.connect(agent_url, client_config=config)
-            msg = create_text_message_object(content=message)
-            msg.task_id = task_id
-            msg.context_id = context_id
+            client = await create_client(agent_url, client_config=config)
+            request = SendMessageRequest(
+                message=new_text_message(
+                    message,
+                    task_id=task_id,
+                    context_id=context_id,
+                    role=Role.ROLE_USER,
+                )
+            )
 
             heartbeat_task = asyncio.create_task(heartbeat())
             try:
-                last_result = None
-                async for result in client.send_message(msg):
-                    last_result = result
-                    if isinstance(result, tuple):
-                        seen_task = result[0]
-                        state = getattr(seen_task.status, "state", None)
-                        state_value = getattr(state, "value", state)
-                        if state_value:
-                            last_state = f"task {state_value}"
-                        await report(last_state)
+                reply: Message | None = None
+                async for event in client.send_message(request):
+                    if event.HasField("message"):
+                        reply = event.message
+                        continue
+                    seen_task = _apply_event(seen_task, event)
+                    last_state = f"task {_state_name(seen_task)}"
+                    await report(last_state)
             finally:
                 heartbeat_task.cancel()
 
-            if last_result is None:
-                return "A2A Error: agent returned no result"
-            if isinstance(last_result, tuple):
-                footer = _ids_footer(last_result[0].id, last_result[0].context_id)
-            elif isinstance(last_result, Message):
-                footer = _ids_footer(last_result.task_id, last_result.context_id)
-            else:
-                footer = ""
-            return _extract_text(last_result) + footer
+            if reply is not None:
+                footer = _ids_footer(reply.task_id, reply.context_id)
+                return _extract_text(reply) + footer
+            if seen_task is not None:
+                footer = _ids_footer(seen_task.id, seen_task.context_id)
+                return _extract_text(seen_task) + footer
+            return "A2A Error: agent returned no result"
     except Exception as e:
         rescue = ""
         if seen_task is not None:
@@ -212,9 +272,9 @@ async def get_a2a_task(task_id: str, agent_url: str = DEFAULT_AGENT_URL) -> str:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as httpx_client:
             config = ClientConfig(streaming=False, httpx_client=httpx_client)
-            client = await ClientFactory.connect(agent_url, client_config=config)
-            task = await client.get_task(TaskQueryParams(id=task_id))
-            return _extract_text((task, None)) + _ids_footer(task.id, task.context_id)
+            client = await create_client(agent_url, client_config=config)
+            task = await client.get_task(GetTaskRequest(id=task_id))
+            return _extract_text(task) + _ids_footer(task.id, task.context_id)
     except Exception as e:
         return f"A2A Error: {e}"
 

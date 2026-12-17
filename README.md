@@ -2,9 +2,9 @@
 
 A minimal [MCP](https://modelcontextprotocol.io) server that bridges MCP clients
 (Claude Desktop, etc.) to [A2A](https://a2a-protocol.org) agents — built directly on
-[`a2a-sdk`](https://pypi.org/project/a2a-sdk/) `0.3.26+`, so it speaks the A2A
-protocol version that current agent servers (e.g. Google ADK's `to_a2a`) actually
-implement.
+[`a2a-sdk`](https://pypi.org/project/a2a-sdk/) 1.x, so it speaks A2A 1.0 and
+still works with agents on A2A 0.3. The version is picked per agent from its
+card; there is nothing to configure.
 
 Stateless by design: no registry file, no local persistence, nothing written to
 disk. Each call opens a connection, does the round trip, and returns — so it never
@@ -18,16 +18,15 @@ The most visible community bridge, PyPI's `a2a-mcp-server`, does not depend on
 protocol. Its hardcoded JSON-RPC methods are `tasks/send`, `tasks/sendSubscribe`,
 `tasks/get`, `tasks/cancel`, `tasks/pushNotification/{get,set}`.
 
-Current `a2a-sdk` (0.3.26+) servers use a different method set entirely:
-`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`,
-`tasks/pushNotificationConfig/{get,set,list,delete}`, `tasks/resubscribe`,
-`agent/getAuthenticatedExtendedCard`.
+Servers built on `a2a-sdk` use different method names entirely: `message/send`,
+`message/stream`, `tasks/get`, ... in A2A 0.3, and `SendMessage`,
+`SendStreamingMessage`, `GetTask`, ... in A2A 1.0.
 
-Point the old bridge at a modern A2A server and every call fails with
+Point the old bridge at one of these servers and sending a message fails with
 `-32601 Method not found` — the server has genuinely never heard of `tasks/send`.
 This isn't a version skew you can fix by bumping a pin; the dialect changed.
 `a2a-mcp-bridge` sidesteps the problem by using `a2a-sdk`'s own client
-(`ClientFactory`, `send_message`), so it always speaks whatever protocol the SDK
+(`create_client`, `send_message`), so it always speaks whatever protocol the SDK
 you install implements.
 
 ## Install
@@ -57,7 +56,7 @@ uv run --script /absolute/path/to/server.py
 
 ## Configure
 
-Two environment variables, both optional:
+Three environment variables, all optional:
 
 | Variable                | Default                 | Purpose                                                          |
 |-------------------------|--------------------------|-------------------------------------------------------------------|
@@ -150,10 +149,16 @@ error message includes its `task_id` for `get_a2a_task`.
 ## Requirements
 
 - Python 3.10+
-- An A2A server speaking `a2a-sdk` 0.3.x semantics (e.g. Google ADK's
-  `to_a2a`, or anything else built on the same SDK). The bridge pins
-  `a2a-sdk>=0.3.26,<1.0.0`: the 1.x SDK line moved to protobuf-based types
-  and is a separate migration.
+- An A2A server speaking A2A 1.0 or 0.3 over JSON-RPC (e.g. Google ADK's
+  `to_a2a`, or anything else built on `a2a-sdk`)
+- `mcp` 2.x and `a2a-sdk` 1.x, installed automatically. If you share an
+  environment with packages that need `mcp` 1.x or `a2a-sdk` 0.3.x, use
+  `uvx` or the single-file form to keep the bridge isolated.
+
+## Upgrading from 0.1.0
+
+Tool names, arguments, output format and environment variables are unchanged.
+Only the dependencies moved: `mcp` 1.x to 2.x, and `a2a-sdk` 0.3.x to 1.x.
 
 ## Development
 

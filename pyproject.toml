@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "a2a-mcp-bridge"
-version = "0.1.0"
-description = "MCP server that bridges MCP clients (e.g. Claude Desktop) to A2A agents, built on the current a2a-sdk protocol (0.3.26+)."
+dynamic = ["version"]
+description = "MCP server that bridges MCP clients (e.g. Claude Desktop) to A2A agents, built on a2a-sdk 1.x (A2A 1.0 and 0.3 agents)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -17,9 +17,9 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-    "mcp>=1.0.0,<2.0.0",
-    "a2a-sdk>=0.3.26,<1.0.0",
-    "httpx>=0.27",
+    "mcp>=2.0.0,<3.0.0",
+    "a2a-sdk>=1.1.0,<2.0.0",
+    "httpx>=0.28.1",
 ]
 
 [project.urls]
@@ -30,7 +30,10 @@ Issues = "https://github.com/ytugarev/a2a-mcp-bridge/issues"
 a2a-mcp-bridge = "a2a_mcp_bridge.server:main"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio"]
+dev = ["pytest", "pytest-asyncio", "a2a-sdk[http-server]", "uvicorn"]
+
+[tool.hatch.version]
+path = "src/a2a_mcp_bridge/server.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/a2a_mcp_bridge"]
